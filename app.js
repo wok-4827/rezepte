@@ -1,13 +1,14 @@
 "use strict";
 // iPhone-Ansicht: Filter → Trefferliste → Rezept. Alle Rezepte werden einmal geladen,
-// gefiltert wird hier. Über https speichert die Seite Rezepte und Bilder für den
-// Offline-Betrieb (Cache Storage), die Seite selbst hält sw.js bereit. Als eigenständige
-// Seite (data-source="datei") kommen die Rezepte aus einer ausgewählten Datei; nichts davon
+// gefiltert wird hier. Im Heimnetz liefert der Mac die Rezepte. Als eigenständige Seite
+// (data-source="datei") kommen sie aus einer ausgewählten Datei und werden samt Bildern im
+// Browser gespeichert (Cache Storage), die Seite selbst hält sw.js bereit; nichts davon
 // verlässt das Gerät. Inhalte kommen nur über textContent in die Seite, nie als HTML.
 
 // ── Logik (ohne Seite, auch einzeln testbar) ────────────────────────────
 
 const number = (v, digits) => v.toFixed(digits).replace(".", ",");
+const euro = v => number(v, 2) + " €";
 const trimmed = v => String(Math.round(v * 100) / 100).replace(".", ",");
 const tagList = r => (r.tags || "").split(",").map(t => t.trim()).filter(t => t && t !== "cookidoo");
 const ownAverage = r => r.ratings.length
@@ -82,9 +83,8 @@ function startApp() {
   const $ = id => document.getElementById(id);
   const main = $("main");
   const empty = { title: "", ingredients: "", tags: [], rating: "" };
-  const offline = location.protocol === "https:" && "caches" in window;
   const fromFile = document.body.dataset.source === "datei";
-  let connected = null, images = null, syncing = false;   // images: {done, total}
+  let images = null;       // gespeicherte Bilder: {done, total}
   let pageStored = false;                                 // sw.js ist aktiv
   let data = null, loadedAt = 0, german = false, view = null;
   let filter = { ...empty };
@@ -221,11 +221,8 @@ function startApp() {
   function statusText() {
     const lines = [`${data.recipes.length} Rezepte`, "Stand der Datenbank: "
       + new Date(data.updated).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" })];
-    if (connected === false) lines.push("Mac nicht erreichbar, gespeicherte Rezepte");
     if (images) lines.push(images.done >= images.total ? (pageStored ? "✓ Offline bereit" : "Bereite Offline-Betrieb vor …")
-      : fromFile ? `Bilder: ${images.done} von ${images.total}. Bitte die Rezeptdatei neu laden.`
-      : syncing ? `Lade Bilder: ${images.done} von ${images.total}. Bitte geöffnet lassen.`
-      : `Bilder: ${images.done} von ${images.total}, der Rest folgt bei der nächsten Verbindung`);
+      : `Bilder: ${images.done} von ${images.total}. Bitte die Rezeptdatei neu laden.`);
     return lines.join("\n");
   }
   function showStatus() { if ($("status")) $("status").textContent = statusText(); }
@@ -264,38 +261,72 @@ function startApp() {
     return el("div", { className: "stars" }, "★★★★★", on);
   }
 
+  const facts = pairs => el("div", { className: "card meta" }, ...pairs.map(([label, value]) =>
+    el("div", {}, el("small", { textContent: label }), String(value))));
+
+  const stepCard = steps => el("div", { className: "card steps" }, ...steps.map(s => s.section !== undefined
+    ? el("h3", { textContent: s.section })
+    : el("div", { className: "step" }, el("div", { className: "num", textContent: s.num }),
+         el("div", {}, ...s.parts.map(p => p.bold ? el("strong", { textContent: p.text }) : p.text)))));
+
+  // Preise stehen immer in der Tabelle, sichtbar macht sie die Klasse "prices"
+  function ingredientCard(r) {
+    const cell = price => el("div", { className: price === null ? "price unknown" : "price",
+      textContent: price === null ? "?" : price === false ? "–" : euro(price) });
+    const rows = r.ingredients.map(i => {
+      const [raw, de, , , , price] = i;
+      const name = german && de || raw;
+      return el("div", { className: "ingredient" }, el("div", { className: "qty", textContent: quantity(i) }),
+        el("div", {}, name, name.toLowerCase() !== raw.toLowerCase() ? el("small", { textContent: raw }) : null),
+        price === undefined ? null : cell(price));
+    });
+    if (r.cost) rows.push(el("div", { className: "ingredient total" }, el("div"),
+      el("div", {}, "Gesamt", r.cost_ok ? null : el("small", { textContent: "ohne Zutaten mit „?“" })), cell(r.cost)));
+    return el("div", { className: "card" }, ...rows);
+  }
+
+  function priceSwitch(card) {
+    const box = el("input", { type: "checkbox", checked: localStorage.getItem("preise") === "ja" });
+    const update = () => card.classList.toggle("prices", box.checked);
+    box.onchange = () => { localStorage.setItem("preise", box.checked ? "ja" : "nein"); update(); };
+    update();
+    return el("label", {}, box, "Preise einblenden");
+  }
+
   function recipeView(r) {
+    const inGrams = r.servings >= 100;   // "670 g" statt einer Anzahl Portionen
+    const ingredients = ingredientCard(r);
     const meta = [
       ["Gesamtzeit", r.total_time_min !== null && r.total_time_min + " min"],
       ["Vorbereitung", r.prep_time_min !== null && r.prep_time_min + " min"],
-      ["Portionen", r.servings], ["Land", r.country],
+      [inGrams ? "Menge" : "Portionen", r.servings && r.servings + (inGrams ? " g" : "")], ["Land", r.country],
       ["Cookidoo ★", r.rating !== null && number(r.rating, 1) + (r.rating_count !== null ? ` (${r.rating_count})` : "")],
-      ["Kalorien", r.kcal !== null && number(r.kcal, 0) + " kcal"],
-    ].filter(([, v]) => v).map(([label, value]) => el("div", {}, el("small", { textContent: label }), String(value)));
+      [inGrams ? "Gesamtpreis" : "Preis pro Portion", r.cost && r.servings
+        && euro(inGrams ? r.cost : r.cost / r.servings) + (r.cost_ok ? "" : " (unvollständig)")],
+    ].filter(([, v]) => v);
     const steps = parseSteps(german && r.instructions_de || r.instructions);
+    const tips = parseSteps(german && r.tips_de || r.tips);
     const own = ownAverage(r);
     return [
       picture(r, "photo", false),
       el("h2", { className: "title", textContent: german && r.title_de || r.title }),
-      el("div", { className: "card meta" }, ...meta),
+      facts(meta),
+      ...(r.nutrition ? [el("h2", { textContent: "Nährwerte pro " + r.nutrition.per }),
+        facts(r.nutrition.values.map(([label, value, unit]) => [label,
+          (unit === "kcal" && value >= 10 ? number(value, 0) : trimmed(value)) + " " + unit]))] : []),
+      ...(tips.length ? [el("h2", { textContent: "Tipps" }), stepCard(tips)] : []),
+      ...(r.notes ? [el("h2", { textContent: "Meine Notizen" }),
+        el("div", { className: "card notes", textContent: r.notes })] : []),
       ...(own === null ? [] : [
         el("h2", { textContent: "Eigene Bewertungen" }),
         el("div", { className: "card raters" }, ...r.ratings.map(([rater, value]) =>
           el("div", {}, el("small", { textContent: rater }), stars(value), el("small", { textContent: number(value, 1) })))),
         el("p", { className: "small", textContent: `Ø ${number(own, 1)} von ${r.ratings.length} Bewerter(n)` })]),
-      el("h2", { textContent: `Zutaten (${r.ingredients.length})` }),
-      el("div", { className: "card" }, ...r.ingredients.map(i => {
-        const [raw, de] = i;
-        const name = german && de || raw;
-        return el("div", { className: "ingredient" }, el("div", { className: "qty", textContent: quantity(i) }),
-          el("div", {}, name, name.toLowerCase() !== raw.toLowerCase() ? el("small", { textContent: raw }) : null));
-      })),
+      el("div", { className: "heading" }, el("h2", { textContent: `Zutaten (${r.ingredients.length})` }),
+        r.ingredients.some(i => i[5] !== undefined) ? priceSwitch(ingredients) : null),
+      ingredients,
       el("h2", { textContent: "Zubereitung" }),
-      steps.length ? el("div", { className: "card steps" }, ...steps.map(s => s.section !== undefined
-        ? el("h3", { textContent: s.section })
-        : el("div", { className: "step" }, el("div", { className: "num", textContent: s.num }),
-             el("div", {}, ...s.parts.map(p => p.bold ? el("strong", { textContent: p.text }) : p.text)))))
-        : el("p", { className: "small", textContent: "Keine Zubereitungsschritte vorhanden." }),
+      steps.length ? stepCard(steps) : el("p", { className: "small", textContent: "Keine Zubereitungsschritte vorhanden." }),
     ];
   }
 
@@ -336,38 +367,7 @@ function startApp() {
     try {
       const stored = await (await caches.open("rezepte")).match("data.json");
       if (stored) use(await stored.json());
-    } catch { /* ohne Speicher weiter mit dem Mac */ }
-  }
-
-  // Alle Bilder für den Offline-Betrieb holen, nur fehlende oder geänderte
-  async function syncImages() {
-    if (syncing) return;
-    syncing = true;
-    try {
-      const cache = await caches.open("bilder");
-      const wanted = new Set(data.recipes.map(imageUrl).filter(Boolean).map(u => new URL(u, location.href).href));
-      const have = new Set((await cache.keys()).map(r => r.url));
-      for (const url of have) if (!wanted.has(url)) await cache.delete(url);
-      const missing = [...wanted].filter(u => !have.has(u));
-      images = { done: wanted.size - missing.length, total: wanted.size };
-      showStatus();
-      let failed = false;
-      const worker = async () => {
-        while (missing.length && !failed) {
-          const url = missing.shift();
-          try {
-            const response = await fetch(url);
-            if (!response.ok) throw new Error(response.status);
-            await cache.put(url, response);
-            images.done++;
-            showStatus();
-          } catch { failed = true; }
-        }
-      };
-      await Promise.all([worker(), worker(), worker(), worker()]);
-    } catch { /* z. B. Speicher voll: Status zeigt, wie viele Bilder da sind */ }
-    syncing = false;
-    showStatus();
+    } catch { /* wie ohne gespeicherte Rezepte */ }
   }
 
   async function load() {
@@ -376,21 +376,13 @@ function startApp() {
     try {
       const response = await fetch("data.json", { signal: abort.signal });
       if (!response.ok) throw new Error(await response.text());
-      const copy = response.clone();
       const fresh = await response.json();
       clearTimeout(timer);
       loadedAt = Date.now();
-      connected = true;
       use(fresh);
-      showStatus();
-      if (offline) {
-        try { await (await caches.open("rezepte")).put("data.json", copy); } catch { return; }
-        syncImages();
-      }
     } catch (e) {
       clearTimeout(timer);
-      connected = false;
-      if (data) { showStatus(); return; }   // vorhandene Rezepte weiter anzeigen
+      if (data) return;   // vorhandene Rezepte weiter anzeigen
       const retry = el("button", { type: "button", className: "primary", textContent: "Erneut versuchen" });
       retry.onclick = () => { main.replaceChildren(el("p", { className: "note", textContent: "Lade Rezepte …" })); load(); };
       const reason = e instanceof TypeError || e.name === "AbortError"
@@ -409,21 +401,17 @@ function startApp() {
   if ("scrollRestoration" in history) history.scrollRestoration = "manual";
   window.addEventListener("hashchange", render);
   document.addEventListener("visibilitychange", () => {
-    if (fromFile) return;
-    const incomplete = images && images.done < images.total;
-    if (!document.hidden && (incomplete || Date.now() - loadedAt > 60000)) load();
+    if (!fromFile && !document.hidden && Date.now() - loadedAt > 60000) load();
   });
-  if (offline) {
-    if ("serviceWorker" in navigator) {
-      if (fromFile) navigator.serviceWorker.addEventListener("controllerchange", render);
-      navigator.serviceWorker.register(fromFile ? "sw.js?datei" : "sw.js").catch(() => {});
-      navigator.serviceWorker.ready.then(() => { pageStored = true; showStatus(); });
-    }
+  if (!fromFile) load();
+  else if (window.isSecureContext && "caches" in window && "serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("controllerchange", render);
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+    navigator.serviceWorker.ready.then(() => { pageStored = true; showStatus(); });
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-    loadStored().then(() => !fromFile ? load() : data ? countImages() : startView());
-  } else if (fromFile) main.replaceChildren(el("p", { className: "note",
+    loadStored().then(() => data ? countImages() : startView());
+  } else main.replaceChildren(el("p", { className: "note",
     textContent: "Dieser Browser kann die Rezepte nicht speichern. Bitte die Seite in Safari öffnen." }));
-  else load();
 }
 
 if (typeof document !== "undefined") startApp();

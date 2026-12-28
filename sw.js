@@ -1,8 +1,8 @@
 "use strict";
-// Offline-Betrieb: hält die Seite selbst bereit. Rezepte und Bilder speichert app.js.
-// VERSION setzt der Server ein; ändert sie sich, werden alle Dateien gemeinsam ersetzt.
-const SHELL = "seite-de914b1715e16477";
-const FROM_FILE = self.location.search === "?datei";   // Bilder nur aus der Rezeptdatei
+// Offline-Betrieb der eigenständigen Seite: hält die Seite selbst bereit. Rezepte und Bilder
+// speichert app.js; fehlende Bilder werden nie aus dem Internet geholt.
+// VERSION setzt tools/build_page.py ein; ändert sie sich, werden alle Dateien gemeinsam ersetzt.
+const SHELL = "seite-2780d2e2fab0ed86";
 const FILES = ["./", "app.js", "style.css", "icon.png"];
 
 self.addEventListener("install", event => event.waitUntil((async () => {
@@ -24,10 +24,10 @@ self.addEventListener("fetch", event => {
   const name = url.pathname.slice(scope.pathname.length);
   const cacheName = name.startsWith("bild/") ? "bilder"
     : name === "" || FILES.includes(name) ? SHELL : null;
-  if (!cacheName) return;   // data.json: app.js entscheidet selbst
+  if (!cacheName) return;   // nicht Teil der Seite
   event.respondWith((async () => {
     const cache = await caches.open(cacheName);
     return await cache.match(event.request, { ignoreSearch: cacheName === SHELL })
-      || (FROM_FILE && cacheName === "bilder" ? new Response(null, { status: 404 }) : fetch(event.request));
+      || (cacheName === "bilder" ? new Response(null, { status: 404 }) : fetch(event.request));
   })());
 });

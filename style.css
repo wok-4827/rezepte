@@ -83,6 +83,22 @@ input[type=text] {
   border-bottom: 1px solid var(--line);
 }
 .ingredient:last-child { border-bottom: 0; }
+.ingredient > div { min-width: 0; overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
+.ingredient .price { display: none; text-align: right; white-space: nowrap; }
+.ingredient .unknown { color: var(--red); }
+.ingredient.total { display: none; font-weight: 600; }
+.ingredient.total small { font-weight: 400; }
+.prices .ingredient { display: grid; grid-template-columns: 70px 1fr auto; }
+.prices .price { display: block; }
+.heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; margin-top: 16px; }
+.heading h2 { margin: 0; }
+.heading label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.heading input {
+  appearance: none; -webkit-appearance: none; display: grid; place-items: center;
+  width: 24px; height: 24px; margin: 0; border: 2px solid var(--sub); border-radius: 6px; background: var(--card);
+}
+.heading input:checked { border-color: var(--fill); background: var(--fill); }
+.heading input:checked::after { content: "✓"; color: #fff; font-size: 16px; font-weight: 700; line-height: 1; }
 .ingredient .qty { color: var(--sub); text-align: right; }
 .ingredient small { display: block; color: var(--sub); }
 .steps { padding: 6px 16px 14px; }
@@ -91,6 +107,8 @@ input[type=text] {
 .step .num { color: var(--accent); font-weight: 700; text-align: right; }
 .step div { overflow-wrap: anywhere; }
 
+.notes { padding: 12px 16px; white-space: pre-line; overflow-wrap: anywhere; }
+
 /* Bilder */
 .row { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; }
 .row > div { min-width: 0; }
@@ -98,18 +116,4 @@ input[type=text] {
 .photo {
   display: block; width: 100%; aspect-ratio: 876 / 720; object-fit: cover;
   margin: 8px 0 0; border-radius: 12px; background: var(--chip);
-}
-
-/* Einrichtungsseite */
-.setup ol { padding: 0; list-style: none; counter-reset: schritt; }
-.setup li {
-  margin: 12px 0; padding: 14px 16px; border-radius: 12px; background: var(--card);
-  counter-increment: schritt;
-}
-.setup li > strong { display: block; }
-.setup li > strong::before { content: counter(schritt) ". "; color: var(--accent); }
-.setup li small { display: block; margin-top: 4px; color: var(--sub); }
-.setup a { color: var(--accent); }
-.setup a.primary {
-  display: grid; place-items: center; margin: 10px 0; color: #fff; text-decoration: none;
 }
