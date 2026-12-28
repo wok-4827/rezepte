@@ -2,7 +2,7 @@
 // Offline-Betrieb der eigenständigen Seite: hält die Seite selbst bereit. Rezepte und Bilder
 // speichert app.js; fehlende Bilder werden nie aus dem Internet geholt.
 // VERSION setzt tools/build_page.py ein; ändert sie sich, werden alle Dateien gemeinsam ersetzt.
-const SHELL = "seite-2780d2e2fab0ed86";
+const SHELL = "seite-3796ba6e87b4b16f";
 const FILES = ["./", "app.js", "style.css", "icon.png"];
 
 self.addEventListener("install", event => event.waitUntil((async () => {

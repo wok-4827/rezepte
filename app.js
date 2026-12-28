@@ -1,5 +1,5 @@
 "use strict";
-// iPhone-Ansicht: Filter → Trefferliste → Rezept. Alle Rezepte werden einmal geladen,
+// iPhone-Ansicht: Startseite (mit Seite "Filter") → Trefferliste → Rezept. Alle Rezepte werden einmal geladen,
 // gefiltert wird hier. Im Heimnetz liefert der Mac die Rezepte. Als eigenständige Seite
 // (data-source="datei") kommen sie aus einer ausgewählten Datei und werden samt Bildern im
 // Browser gespeichert (Cache Storage), die Seite selbst hält sw.js bereit; nichts davon
@@ -19,6 +19,52 @@ function parseRating(text) {
   return Number.isFinite(value) ? value : null;
 }
 
+// Nährwerte und Kosten zum Filtern und Sortieren: pro Portion, Stück, Glas …, bei Rezepten
+// mit Mengenangabe in Gramm einheitlich pro 100 g. null = keine Angabe.
+function nutrient(label, digits) {
+  return r => {
+    const entry = r.nutrition && r.nutrition.values.find(v => v[0] === label);
+    if (!entry) return null;
+    const grams = r.nutrition.per.match(/^(\d+) (g|Gramm)$/);
+    return round(grams ? entry[1] * 100 / grams[1] : entry[1], digits);
+  };
+}
+const round = (v, digits) => Number(v.toFixed(digits));   // wie in der Anzeige
+const portionCost = r => r.cost && r.servings
+  ? round(r.cost / r.servings * (r.servings >= 100 ? 100 : 1), 2) : null;
+
+// Größen für "von … bis" und zum Sortieren: [Schlüssel, Name, Einheit, Wert, Name beim Sortieren]
+const MEASURES = [
+  ["total", "Gesamtzeit", "min", r => r.total_time_min],
+  ["prep", "Vorbereitungszeit", "min", r => r.prep_time_min],
+  ["stars", "Bewertung", "★", r => r.rating === null ? null : round(r.rating, 1)],
+  ["kcal", "Kalorien", "kcal", nutrient("Kalorien", 0), "Kalorien/Portion"],
+  ["carbs", "Kohlenhydrate", "g", nutrient("Kohlenhydrate", 1), "Kohlenhydrate/Portion"],
+  ["fat", "Fett", "g", nutrient("Fett", 1), "Fett/Portion"],
+  ["protein", "Protein", "g", nutrient("Protein", 1), "Protein/Portion"],
+  ["cost", "Kosten", "€", portionCost, "Kosten/Portion"],
+];
+const measure = key => MEASURES.find(m => m[0] === key);
+const OWN = ["own", "Eigene Bewertung", "★", ownAverage];
+const SORTS = [measure("stars"), OWN, ...["total", "prep", "cost", "kcal", "carbs", "fat", "protein"].map(measure)];
+
+function inRanges(r, ranges) {
+  return Object.entries(ranges || {}).every(([key, [from, to]]) => {
+    const min = parseRating(from), max = parseRating(to);
+    if (min === null && max === null) return true;
+    const value = measure(key)[3](r);
+    return value !== null && (min === null || value >= min) && (max === null || value <= max);
+  });
+}
+
+// Rezepte ohne Angabe stehen immer am Ende; bei Gleichstand die besser bewerteten zuerst
+function sortRecipes(recipes, { key, up }) {
+  const value = (SORTS.find(s => s[0] === key) || OWN)[3];
+  return recipes.map(r => [value(r), r]).sort(([a, x], [b, y]) =>
+    (a === null) - (b === null) || (a === null ? 0 : up ? a - b : b - a)
+    || (ownAverage(y) || 0) - (ownAverage(x) || 0) || (y.rating || 0) - (x.rating || 0)).map(([, r]) => r);
+}
+
 function filterRecipes(recipes, filter) {
   const has = (text, q) => (text || "").toLowerCase().includes(q);
   const title = filter.title.trim().toLowerCase();
@@ -29,7 +75,7 @@ function filterRecipes(recipes, filter) {
     && wanted.every(q => r.ingredients.some(([raw, de]) => has(raw, q) || has(de, q)))
     && filter.tags.every(t => tagList(r).includes(t))
     && (min === null || (ownAverage(r) !== null && ownAverage(r) >= min))
-  ).sort((a, b) => (ownAverage(b) || 0) - (ownAverage(a) || 0) || (b.rating || 0) - (a.rating || 0));
+    && inRanges(r, filter.ranges));
 }
 
 const imageUrl = r => r.image ? `bild/${encodeURIComponent(r.source)}.jpg?v=${r.image}` : null;
@@ -82,13 +128,15 @@ async function readRecipeFile(file) {
 function startApp() {
   const $ = id => document.getElementById(id);
   const main = $("main");
-  const empty = { title: "", ingredients: "", tags: [], rating: "" };
+  const empty = { title: "", ingredients: "", tags: [], rating: "", ranges: {} };   // ranges: {Schlüssel: [von, bis]}
   const fromFile = document.body.dataset.source === "datei";
   let images = null;       // gespeicherte Bilder: {done, total}
   let pageStored = false;                                 // sw.js ist aktiv
   let data = null, loadedAt = 0, german = false, view = null;
   let filter = { ...empty };
   try { filter = { ...empty, ...JSON.parse(sessionStorage.getItem("filter")) }; } catch { /* leer */ }
+  let sorting = { key: "own", up: false };
+  try { sorting = { ...sorting, ...JSON.parse(localStorage.getItem("sortierung")) }; } catch { /* Standard */ }
   const scroll = {};
   const trail = [];   // besuchte Ansichten, um "eine zurück" von "neu geöffnet" zu unterscheiden
 
@@ -99,30 +147,78 @@ function startApp() {
   }
   const saveFilter = () => sessionStorage.setItem("filter", JSON.stringify(filter));
 
-  function filterView() {
+  const activeRanges = () => Object.values(filter.ranges).filter(r => r.some(v => parseRating(v) !== null)).length;
+
+  function textField(value, label, placeholder, mode, action) {
+    const field = el("input", { type: "text", value, placeholder, autocomplete: "off",
+                                enterKeyHint: "search", spellcheck: false });
+    if (mode) field.inputMode = mode;
+    field.setAttribute("aria-label", label);
+    field.setAttribute("autocorrect", "off");
+    field.oninput = () => action(field.value);
+    field.onkeydown = e => { if (e.key === "Enter") { field.blur(); location.hash = "liste"; } };
+    return field;
+  }
+
+  function toggle(className, text, isOn, action) {
+    const b = el("button", { type: "button", className, textContent: text });
+    b.update = () => b.setAttribute("aria-pressed", isOn());
+    b.onclick = action;
+    b.update();
+    return b;
+  }
+
+  // "Rezepte anzeigen" mit Trefferzahl und "Filter zurücksetzen"; update() nach jeder Änderung
+  function filterActions(isSet, clear) {
+    const show = el("button", { type: "button", className: "primary" });
+    show.onclick = () => { location.hash = "liste"; };
     const reset = el("button", { type: "button", className: "reset", textContent: "Filter zurücksetzen" });
-    const changed = () => {
+    reset.onclick = () => { clear(); saveFilter(); render(); };
+    const node = el("div", { className: "actions" }, show, reset);
+    node.update = () => {
       saveFilter();
-      reset.hidden = !(filter.title || filter.ingredients || filter.rating || filter.tags.length);
+      show.textContent = `Rezepte anzeigen (${filterRecipes(data.recipes, filter).length})`;
+      reset.hidden = !isSet();
     };
-    reset.onclick = () => { filter = { ...empty, tags: [] }; saveFilter(); render(); };
-    const input = (key, label, placeholder, mode) => {
-      const field = el("input", { type: "text", value: filter[key], placeholder, autocomplete: "off",
-                                  enterKeyHint: "search", spellcheck: false });
-      if (mode) field.inputMode = mode;
-      field.setAttribute("aria-label", label);
-      field.setAttribute("autocorrect", "off");
-      field.oninput = () => { filter[key] = field.value; changed(); };
-      field.onkeydown = e => { if (e.key === "Enter") { field.blur(); location.hash = "liste"; } };
-      return field;
-    };
-    const toggle = (className, text, isOn, action) => {
-      const b = el("button", { type: "button", className, textContent: text });
-      b.update = () => b.setAttribute("aria-pressed", isOn());
-      b.onclick = () => { action(); changed(); };
-      b.update();
-      return b;
-    };
+    node.update();
+    return node;
+  }
+
+  // Eigene Seite hinter dem Knopf "Filter": Mindestbewertung und Bereiche von … bis
+  function rangeView() {
+    const actions = filterActions(() => filter.rating || activeRanges(),
+      () => { filter.rating = ""; filter.ranges = {}; });
+    const rating = textField(filter.rating, "Eigene Mindestbewertung", "z. B. 3,5", "decimal",
+      value => { filter.rating = value; chips.forEach(c => c.update()); actions.update(); });
+    const chips = ["3", "3,5", "4", "4,5"].map(v => toggle("chip", v,
+      () => parseRating(filter.rating) === parseRating(v),
+      () => { filter.rating = rating.value = v; chips.forEach(c => c.update()); actions.update(); }));
+    const rows = MEASURES.map(([key, name, unit]) => {
+      const field = (i, word) => textField((filter.ranges[key] || ["", ""])[i], `${name} ${word}`, word, "decimal", value => {
+        const range = [...(filter.ranges[key] || ["", ""])];
+        range[i] = value;
+        filter.ranges = { ...filter.ranges, [key]: range };
+        actions.update();
+      });
+      return el("div", { className: "range" }, el("div", {}, name, el("small", { textContent: unit })),
+        field(0, "von"), field(1, "bis"));
+    });
+    return [
+      el("h2", { textContent: "Eigene Mindestbewertung" }), el("div", { className: "rating" }, rating, ...chips),
+      el("h2", { textContent: "Von … bis" }), el("div", { className: "card" }, ...rows),
+      el("p", { className: "small", textContent: "Kalorien bis Kosten gelten pro Portion, Stück oder Glas, "
+        + "bei Rezepten mit Mengenangabe in Gramm pro 100 g." }),
+      actions,
+    ];
+  }
+
+  function filterView() {
+    const count = activeRanges() + (parseRating(filter.rating) !== null);
+    const actions = filterActions(
+      () => filter.title || filter.ingredients || filter.rating || filter.tags.length || activeRanges(),
+      () => { filter = { ...empty }; });
+    const input = (key, label, placeholder) => textField(filter[key], label, placeholder, "",
+      value => { filter[key] = value; actions.update(); });
 
     const tags = [...new Set(data.recipes.flatMap(tagList))].sort((a, b) => a.localeCompare(b, "de"));
     filter.tags = filter.tags.filter(t => tags.includes(t));
@@ -130,27 +226,21 @@ function startApp() {
       const b = toggle("check", t, () => filter.tags.includes(t), () => {
         filter.tags = filter.tags.includes(t) ? filter.tags.filter(x => x !== t) : [...filter.tags, t];
         b.update();
+        actions.update();
       });
       return b;
     }));
-
-    const rating = input("rating", "Eigene Mindestbewertung", "z. B. 3,5", "decimal");
-    const chips = ["3", "3,5", "4", "4,5"].map(v => toggle("chip", v,
-      () => parseRating(filter.rating) === parseRating(v),
-      () => { filter.rating = rating.value = v; chips.forEach(c => c.update()); }));
-    rating.addEventListener("input", () => chips.forEach(c => c.update()));
-
-    const show = el("button", { type: "button", className: "primary", textContent: "Rezepte anzeigen" });
-    show.onclick = () => { location.hash = "liste"; };
-    changed();
+    const more = el("button", { type: "button", className: "more" }, "Filter",
+      el("span", { textContent: (count ? `${count} aktiv` : "Zeit, Bewertung, Nährwerte, Kosten") + "  ›" }));
+    more.onclick = () => { location.hash = "filter"; };
+    actions.update();
     return [
       el("h2", { textContent: "Titel" }), input("title", "Titel", "z. B. Risotto"),
       el("h2", { textContent: "Zutaten" }), input("ingredients", "Zutaten", "z. B. Parmesan; Sahne"),
       el("p", { className: "small", textContent: "Mehrere Zutaten mit ; trennen" }),
-      el("h2", { textContent: "Eigene Mindestbewertung" }), el("div", { className: "rating" }, rating, ...chips),
+      more, actions,
       el("h2", { textContent: "Rezeptlisten" }),
       tags.length ? lists : el("p", { className: "small", textContent: "Keine Rezeptlisten vorhanden" }),
-      el("div", { className: "actions" }, show, reset),
       el("p", { id: "status", className: "note", textContent: statusText() }),
       fromFile ? fileButton("Neue Rezeptdatei laden", "reset plain") : null,
     ];
@@ -241,7 +331,26 @@ function startApp() {
   function listView(recipes) {
     if (!recipes.length)
       return [el("p", { className: "note", textContent: "Keine Rezepte gefunden.\nVersuche die Filter anzupassen." })];
-    return [el("div", { className: "card" }, ...recipes.map(r => {
+    const card = el("div", { className: "card" });
+    const fill = () => card.replaceChildren(...rows(sortRecipes(recipes, sorting)));
+    const changed = () => { localStorage.setItem("sortierung", JSON.stringify(sorting)); fill(); };
+    const select = el("select", {}, ...SORTS.map(([key, name, , , long]) =>
+      el("option", { value: key, textContent: long || name, selected: key === sorting.key })));
+    select.onchange = () => { sorting.key = select.value; changed(); };
+    const direction = (text, up) => {
+      const box = el("input", { type: "radio", name: "richtung", checked: sorting.up === up });
+      box.onchange = () => { sorting.up = up; changed(); };
+      return el("label", {}, box, text);
+    };
+    fill();
+    return [el("div", { className: "sort" }, el("label", {}, "Sortieren:", select),
+      direction("aufsteigend", true), direction("absteigend", false)), card];
+  }
+
+  function rows(recipes) {
+    // Den Wert mit anzeigen, nach dem sortiert ist, falls er nicht ohnehin in der Zeile steht
+    const extra = ["stars", "own", "total"].includes(sorting.key) ? null : measure(sorting.key);
+    return recipes.map(r => {
       const own = ownAverage(r);
       return el("a", { className: "row", href: "#" + encodeURIComponent(r.source || r.id) },
         el("div", {},
@@ -249,10 +358,18 @@ function startApp() {
           el("div", { className: "facts" },
             own !== null ? el("span", { className: "own", textContent: "★ " + number(own, 1) }) : null,
             r.rating !== null ? el("span", { textContent: "☆ " + number(r.rating, 1) }) : null,
-            r.total_time_min !== null ? el("span", { textContent: r.total_time_min + " min" }) : null),
+            r.total_time_min !== null ? el("span", { textContent: r.total_time_min + " min" }) : null,
+            extra ? el("span", { className: "sorted", textContent: extraText(extra, r) }) : null),
           el("div", { className: "tags", textContent: tagList(r).join(" · ") })),
         picture(r, "", true));
-    }))];
+    });
+  }
+
+  function extraText([key, name, unit, value], r) {
+    const v = value(r);
+    if (v === null) return "ohne Angabe";
+    if (key === "cost") return euro(v);
+    return `${key === "prep" ? "Vorb. " : key === "kcal" ? "" : name + " "}${trimmed(v)} ${unit}`;
   }
 
   function stars(value) {
@@ -334,7 +451,7 @@ function startApp() {
     if (!data) return;
     if (view !== null) scroll[view] = window.scrollY;
     const target = decodeURIComponent(location.hash.slice(1));
-    const recipe = target && target !== "liste"
+    const recipe = target && target !== "liste" && target !== "filter"
       ? data.recipes.find(r => (r.source || String(r.id)) === target) : null;
     let heading = document.title, nodes;
     if (recipe) { heading = ""; nodes = recipeView(recipe); }
@@ -342,7 +459,8 @@ function startApp() {
       const hits = filterRecipes(data.recipes, filter);
       heading = hits.length === 1 ? "1 Rezept" : hits.length + " Rezepte";
       nodes = listView(hits);
-    } else nodes = filterView();
+    } else if (target === "filter") { heading = "Filter"; nodes = rangeView(); }
+    else nodes = filterView();
     main.replaceChildren(...nodes.filter(Boolean));
     $("heading").textContent = heading;
     $("back").hidden = !target;
@@ -355,7 +473,7 @@ function startApp() {
     window.scrollTo(0, view === target ? scroll[target] || 0 : forward ? 0 : scroll[target] || 0);
     view = target;
   }
-  const depth = target => !target ? 0 : target === "liste" ? 1 : 2;
+  const depth = target => !target ? 0 : target === "liste" || target === "filter" ? 1 : 2;
 
   function use(fresh) {
     const typing = document.activeElement && document.activeElement.tagName === "INPUT";
