@@ -1,5 +1,5 @@
 "use strict";
-// iPhone-Ansicht: Startseite (mit Seite "Filter") → Trefferliste → Rezept. Alle Rezepte werden einmal geladen,
+// iPhone-Ansicht: Startseite (mit Seiten "Filter" und "Einkaufsliste") → Trefferliste → Rezept. Alle Rezepte werden einmal geladen,
 // gefiltert wird hier. Im Heimnetz liefert der Mac die Rezepte. Als eigenständige Seite
 // (data-source="datei") kommen sie aus einer ausgewählten Datei und werden samt Bildern im
 // Browser gespeichert (Cache Storage), die Seite selbst hält sw.js bereit; nichts davon
@@ -80,9 +80,43 @@ function filterRecipes(recipes, filter) {
 
 const imageUrl = r => r.image ? `bild/${encodeURIComponent(r.source)}.jpg?v=${r.image}` : null;
 
-function quantity([, , amount, range, unit]) {
-  const value = range || (amount === null ? "" : trimmed(amount));
+const recipeKey = r => r.source || String(r.id);
+const inGrams = r => r.servings >= 100;   // "670 g" statt einer Anzahl Portionen
+const rangeParts = range => range.split("-").map(v => parseFloat(v.replace(",", ".")));
+const unitAmount = (v, unit) => trimmed((unit === "g" || unit === "ml") && v >= 10 ? Math.round(v) : v);
+
+// factor: gewählte / ursprüngliche Portionen
+function quantity([, , amount, range, unit], factor = 1) {
+  const show = v => factor === 1 ? trimmed(v) : unitAmount(v * factor, unit);
+  const value = range ? rangeParts(range).map(show).join("-") : amount === null ? "" : show(amount);
   return [value, unit].filter(Boolean).join(" ");
+}
+
+// Einkaufsliste: cart = {Rezept: Portionen}, done = {Zutat: Menge beim Abhaken}.
+// Je Zutat eine Zeile, verschiedene Einheiten nebeneinander ("2 Stk. + 100 g"), bei
+// Mengenbereichen zählt der größere Wert. stock: Zutaten ohne Preisberechnung (Salz, Gewürze …).
+// Ändert sich die Menge einer abgehakten Zutat, ist sie wieder offen.
+function shoppingItems(recipes, cart, done) {
+  const items = new Map();
+  for (const r of recipes) {
+    if (!cart[recipeKey(r)]) continue;
+    const factor = r.servings ? cart[recipeKey(r)] / r.servings : 1;
+    for (const [raw, de, amount, range, unit, price, listName] of r.ingredients) {
+      const name = listName || de || raw, key = name.toLowerCase();
+      if (key === "wasser") continue;
+      if (!items.has(key)) items.set(key, { key, name, stock: true, units: new Map(), recipes: [] });
+      const item = items.get(key);
+      item.stock = item.stock && price === false;
+      if (!item.recipes.includes(r.title)) item.recipes.push(r.title);
+      const value = range ? Math.max(...rangeParts(range)) : amount;
+      if (value !== null) item.units.set(unit || "", (item.units.get(unit || "") || 0) + value * factor);
+    }
+  }
+  return [...items.values()].map(({ units, ...item }) => {
+    const text = [...units].sort(([a], [b]) => a.localeCompare(b, "de"))
+      .map(([unit, v]) => [unitAmount(v, unit), unit].filter(Boolean).join(" ")).join(" + ");
+    return { ...item, text, done: done[item.key] === text };
+  }).sort((a, b) => a.name.localeCompare(b.name, "de"));
 }
 
 // Ältere Importe enthalten <nobr>/<strong> statt **; alles andere an Tags entfällt.
@@ -137,6 +171,9 @@ function startApp() {
   try { filter = { ...empty, ...JSON.parse(sessionStorage.getItem("filter")) }; } catch { /* leer */ }
   let sorting = { key: "own", up: false };
   try { sorting = { ...sorting, ...JSON.parse(localStorage.getItem("sortierung")) }; } catch { /* Standard */ }
+  let shopping = { cart: {}, done: {} };
+  try { shopping = { ...shopping, ...JSON.parse(localStorage.getItem("einkauf")) }; } catch { /* leer */ }
+  const portions = {};   // umgerechnete Portionen von Rezepten, die nicht auf der Einkaufsliste stehen
   const scroll = {};
   const trail = [];   // besuchte Ansichten, um "eine zurück" von "neu geöffnet" zu unterscheiden
 
@@ -145,6 +182,7 @@ function startApp() {
     node.append(...children.filter(c => c !== null && c !== undefined && c !== ""));
     return node;
   }
+  const saveShopping = () => localStorage.setItem("einkauf", JSON.stringify(shopping));
   const saveFilter = () => sessionStorage.setItem("filter", JSON.stringify(filter));
 
   const activeRanges = () => Object.values(filter.ranges).filter(r => r.some(v => parseRating(v) !== null)).length;
@@ -233,12 +271,16 @@ function startApp() {
     const more = el("button", { type: "button", className: "more" }, "Filter",
       el("span", { textContent: (count ? `${count} aktiv` : "Zeit, Bewertung, Nährwerte, Kosten") + "  ›" }));
     more.onclick = () => { location.hash = "filter"; };
+    const chosen = data.recipes.filter(r => shopping.cart[recipeKey(r)]).length;
+    const list = el("button", { type: "button", className: "more" }, "Einkaufsliste",
+      el("span", { textContent: (chosen ? chosen + (chosen === 1 ? " Rezept" : " Rezepte") : "noch leer") + "  ›" }));
+    list.onclick = () => { location.hash = "einkauf"; };
     actions.update();
     return [
       el("h2", { textContent: "Titel" }), input("title", "Titel", "z. B. Risotto"),
       el("h2", { textContent: "Zutaten" }), input("ingredients", "Zutaten", "z. B. Parmesan; Sahne"),
       el("p", { className: "small", textContent: "Mehrere Zutaten mit ; trennen" }),
-      more, actions,
+      more, actions, list,
       el("h2", { textContent: "Rezeptlisten" }),
       tags.length ? lists : el("p", { className: "small", textContent: "Keine Rezeptlisten vorhanden" }),
       el("p", { id: "status", className: "note", textContent: statusText() }),
@@ -352,14 +394,15 @@ function startApp() {
     const extra = ["stars", "own", "total"].includes(sorting.key) ? null : measure(sorting.key);
     return recipes.map(r => {
       const own = ownAverage(r);
-      return el("a", { className: "row", href: "#" + encodeURIComponent(r.source || r.id) },
+      return el("a", { className: "row", href: "#" + encodeURIComponent(recipeKey(r)) },
         el("div", {},
           el("strong", { textContent: r.title }),
           el("div", { className: "facts" },
             own !== null ? el("span", { className: "own", textContent: "★ " + number(own, 1) }) : null,
             r.rating !== null ? el("span", { textContent: "☆ " + number(r.rating, 1) }) : null,
             r.total_time_min !== null ? el("span", { textContent: r.total_time_min + " min" }) : null,
-            extra ? el("span", { className: "sorted", textContent: extraText(extra, r) }) : null),
+            extra ? el("span", { className: "sorted", textContent: extraText(extra, r) }) : null,
+            shopping.cart[recipeKey(r)] ? el("span", { className: "listed", textContent: "✓ Einkaufsliste" }) : null),
           el("div", { className: "tags", textContent: tagList(r).join(" · ") })),
         picture(r, "", true));
     });
@@ -386,20 +429,101 @@ function startApp() {
     : el("div", { className: "step" }, el("div", { className: "num", textContent: s.num }),
          el("div", {}, ...s.parts.map(p => p.bold ? el("strong", { textContent: p.text }) : p.text)))));
 
+  const chosenPortions = r => shopping.cart[recipeKey(r)] || portions[recipeKey(r)] || r.servings;
+
+  // − 4 +; bei Mengenangaben in Gramm in halben Rezepten
+  function stepper(r, changed) {
+    const step = inGrams(r) ? r.servings / 2 : 1, key = recipeKey(r);
+    const value = el("span");
+    const button = (text, label, delta) => {
+      const b = el("button", { type: "button", textContent: text });
+      b.setAttribute("aria-label", label);
+      b.onclick = () => {
+        const next = chosenPortions(r) + delta;
+        if (shopping.cart[key]) { shopping.cart[key] = next; saveShopping(); } else portions[key] = next;
+        update();
+        changed();
+      };
+      return b;
+    };
+    const less = button("−", "Weniger", -step), more = button("+", "Mehr", step);
+    const update = () => {
+      value.textContent = trimmed(chosenPortions(r)) + (inGrams(r) ? " g" : "");
+      less.disabled = chosenPortions(r) - step < (inGrams(r) ? step : 1);
+    };
+    update();
+    return el("div", { className: "stepper" }, less, value, more);
+  }
+
+  function shoppingView() {
+    const recipes = data.recipes.filter(r => shopping.cart[recipeKey(r)]);
+    if (!recipes.length)
+      return [el("p", { className: "note", textContent: "Die Einkaufsliste ist leer.\n"
+        + "Öffne ein Rezept und tippe bei den Zutaten auf „Auf die Einkaufsliste“." })];
+    const items = shoppingItems(data.recipes, shopping.cart, shopping.done);
+    const tick = item => {
+      const text = el("div", {}, item.name, el("small", { textContent: item.recipes.join(" · ") }));
+      const b = toggle("buy", "", () => item.done, () => {
+        if (item.done) delete shopping.done[item.key]; else shopping.done[item.key] = item.text;
+        saveShopping();
+        render();
+      });
+      b.append(text, el("div", { className: "qty", textContent: item.text }));
+      return b;
+    };
+    const section = (title, part, hint) => part.length ? [
+      el("h2", { textContent: `${title} (${part.length})` }), el("div", { className: "card" }, ...part.map(tick)),
+      hint ? el("p", { className: "small", textContent: hint }) : null] : [];
+    const open = items.filter(i => !i.done);
+    const clear = el("button", { type: "button", className: "reset", textContent: "Einkaufsliste leeren" });
+    clear.onclick = () => {
+      if (!confirm("Alle Rezepte von der Einkaufsliste nehmen?")) return;
+      shopping = { cart: {}, done: {} };
+      saveShopping();
+      render();
+    };
+    return [
+      el("h2", { textContent: "Rezepte" }),
+      el("div", { className: "card" }, ...recipes.map(r => {
+        const remove = el("button", { type: "button", className: "remove", textContent: "✕" });
+        remove.setAttribute("aria-label", r.title + " entfernen");
+        remove.onclick = () => { setListed(r, false); render(); };
+        return el("div", { className: "chosen" },
+          el("a", { href: "#" + encodeURIComponent(recipeKey(r)), textContent: r.title }),
+          r.servings ? stepper(r, render) : el("div"), remove);
+      })),
+      ...section("Einkaufen", open.filter(i => !i.stock)),
+      ...section("Vorrat prüfen", open.filter(i => i.stock), "Salz, Gewürze und anderes, das du nicht in die Preise einrechnest."),
+      ...section("Erledigt", items.filter(i => i.done)),
+      clear,
+    ];
+  }
+
+  function setListed(r, listed) {
+    const key = recipeKey(r), value = chosenPortions(r) || 1;
+    if (listed) shopping.cart[key] = value;
+    else { delete shopping.cart[key]; portions[key] = r.servings ? value : undefined; }
+    // Häkchen von Zutaten vergessen, die nicht mehr auf der Liste stehen
+    const left = new Set(shoppingItems(data.recipes, shopping.cart, {}).map(i => i.key));
+    for (const name of Object.keys(shopping.done)) if (!left.has(name)) delete shopping.done[name];
+    saveShopping();
+  }
+
   // Preise stehen immer in der Tabelle, sichtbar macht sie die Klasse "prices"
-  function ingredientCard(r) {
+  function ingredientRows(r) {
+    const factor = r.servings ? chosenPortions(r) / r.servings : 1;
     const cell = price => el("div", { className: price === null ? "price unknown" : "price",
       textContent: price === null ? "?" : price === false ? "–" : euro(price) });
     const rows = r.ingredients.map(i => {
       const [raw, de, , , , price] = i;
       const name = german && de || raw;
-      return el("div", { className: "ingredient" }, el("div", { className: "qty", textContent: quantity(i) }),
+      return el("div", { className: "ingredient" }, el("div", { className: "qty", textContent: quantity(i, factor) }),
         el("div", {}, name, name.toLowerCase() !== raw.toLowerCase() ? el("small", { textContent: raw }) : null),
-        price === undefined ? null : cell(price));
+        price === undefined ? null : cell(price && price * factor));
     });
     if (r.cost) rows.push(el("div", { className: "ingredient total" }, el("div"),
-      el("div", {}, "Gesamt", r.cost_ok ? null : el("small", { textContent: "ohne Zutaten mit „?“" })), cell(r.cost)));
-    return el("div", { className: "card" }, ...rows);
+      el("div", {}, "Gesamt", r.cost_ok ? null : el("small", { textContent: "ohne Zutaten mit „?“" })), cell(r.cost * factor)));
+    return rows;
   }
 
   function priceSwitch(card) {
@@ -411,21 +535,36 @@ function startApp() {
   }
 
   function recipeView(r) {
-    const inGrams = r.servings >= 100;   // "670 g" statt einer Anzahl Portionen
-    const ingredients = ingredientCard(r);
+    const ingredients = el("div", { className: "card" });
+    const converted = el("p", { className: "small" });
+    const fill = () => {
+      ingredients.replaceChildren(...ingredientRows(r));
+      converted.hidden = chosenPortions(r) === r.servings;
+      converted.textContent = `Zutaten umgerechnet, das Rezept ist für ${r.servings}${inGrams(r) ? " g" : ""}. `
+        + "Mengen und Zeiten in der Zubereitung sind unverändert.";
+    };
+    fill();
+    const listed = toggle("list", "", () => Boolean(shopping.cart[recipeKey(r)]), () => {
+      setListed(r, !shopping.cart[recipeKey(r)]);
+      listed.update();
+      name();
+    });
+    const name = () => { listed.textContent = shopping.cart[recipeKey(r)] ? "✓ Auf der Einkaufsliste" : "Auf die Einkaufsliste"; };
+    name();
     const meta = [
       ["Gesamtzeit", r.total_time_min !== null && r.total_time_min + " min"],
       ["Vorbereitung", r.prep_time_min !== null && r.prep_time_min + " min"],
-      [inGrams ? "Menge" : "Portionen", r.servings && r.servings + (inGrams ? " g" : "")], ["Land", r.country],
+      [inGrams(r) ? "Menge" : "Portionen", r.servings && r.servings + (inGrams(r) ? " g" : "")], ["Land", r.country],
       ["Cookidoo ★", r.rating !== null && number(r.rating, 1) + (r.rating_count !== null ? ` (${r.rating_count})` : "")],
-      [inGrams ? "Gesamtpreis" : "Preis pro Portion", r.cost && r.servings
-        && euro(inGrams ? r.cost : r.cost / r.servings) + (r.cost_ok ? "" : " (unvollständig)")],
+      [inGrams(r) ? "Gesamtpreis" : "Preis pro Portion", r.cost && r.servings
+        && euro(inGrams(r) ? r.cost : r.cost / r.servings) + (r.cost_ok ? "" : " (unvollständig)")],
     ].filter(([, v]) => v);
     const steps = parseSteps(german && r.instructions_de || r.instructions);
     const tips = parseSteps(german && r.tips_de || r.tips);
     const own = ownAverage(r);
     return [
       picture(r, "photo", false),
+      tagList(r).length ? el("div", { className: "lists", textContent: tagList(r).join(" · ") }) : null,
       el("h2", { className: "title", textContent: german && r.title_de || r.title }),
       facts(meta),
       ...(r.nutrition ? [el("h2", { textContent: "Nährwerte pro " + r.nutrition.per }),
@@ -441,7 +580,9 @@ function startApp() {
         el("p", { className: "small", textContent: `Ø ${number(own, 1)} von ${r.ratings.length} Bewerter(n)` })]),
       el("div", { className: "heading" }, el("h2", { textContent: `Zutaten (${r.ingredients.length})` }),
         r.ingredients.some(i => i[5] !== undefined) ? priceSwitch(ingredients) : null),
-      ingredients,
+      el("div", { className: "card portions" },
+        r.servings ? el("div", {}, inGrams(r) ? "Menge" : "Portionen", stepper(r, fill)) : null, listed),
+      converted, ingredients,
       el("h2", { textContent: "Zubereitung" }),
       steps.length ? stepCard(steps) : el("p", { className: "small", textContent: "Keine Zubereitungsschritte vorhanden." }),
     ];
@@ -451,8 +592,7 @@ function startApp() {
     if (!data) return;
     if (view !== null) scroll[view] = window.scrollY;
     const target = decodeURIComponent(location.hash.slice(1));
-    const recipe = target && target !== "liste" && target !== "filter"
-      ? data.recipes.find(r => (r.source || String(r.id)) === target) : null;
+    const recipe = depth(target) === 2 ? data.recipes.find(r => recipeKey(r) === target) : null;
     let heading = document.title, nodes;
     if (recipe) { heading = ""; nodes = recipeView(recipe); }
     else if (target === "liste") {
@@ -460,6 +600,7 @@ function startApp() {
       heading = hits.length === 1 ? "1 Rezept" : hits.length + " Rezepte";
       nodes = listView(hits);
     } else if (target === "filter") { heading = "Filter"; nodes = rangeView(); }
+    else if (target === "einkauf") { heading = "Einkaufsliste"; nodes = shoppingView(); }
     else nodes = filterView();
     main.replaceChildren(...nodes.filter(Boolean));
     $("heading").textContent = heading;
@@ -473,7 +614,7 @@ function startApp() {
     window.scrollTo(0, view === target ? scroll[target] || 0 : forward ? 0 : scroll[target] || 0);
     view = target;
   }
-  const depth = target => !target ? 0 : target === "liste" || target === "filter" ? 1 : 2;
+  const depth = target => !target ? 0 : ["liste", "filter", "einkauf"].includes(target) ? 1 : 2;
 
   function use(fresh) {
     const typing = document.activeElement && document.activeElement.tagName === "INPUT";
@@ -511,7 +652,7 @@ function startApp() {
 
   // Eine Ebene höher, auch wenn die Seite direkt beim Rezept geöffnet wurde
   $("back").onclick = () => {
-    const parent = depth(view) === 2 ? "liste" : "";
+    const parent = depth(view) < 2 ? "" : trail[trail.length - 2] === "einkauf" ? "einkauf" : "liste";
     if (trail[trail.length - 2] === parent) history.back();
     else { trail.pop(); location.replace("#" + parent); }
   };
