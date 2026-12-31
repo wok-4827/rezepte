@@ -169,8 +169,9 @@ function startApp() {
   let images = null;       // gespeicherte Bilder: {done, total}
   let pageStored = false;                                 // sw.js ist aktiv
   let data = null, loadedAt = 0, german = false, view = null;
-  let filter = { ...empty };
-  try { filter = { ...empty, ...JSON.parse(sessionStorage.getItem("filter")) }; } catch { /* leer */ }
+  const ownVersion = () => localStorage.getItem("thermomix") || "";   // bleibt anders als die übrigen Filter gespeichert
+  let filter = { ...empty, version: ownVersion() };
+  try { filter = { ...filter, ...JSON.parse(sessionStorage.getItem("filter")) }; } catch { /* leer */ }
   let sorting = { key: "own", up: false };
   try { sorting = { ...sorting, ...JSON.parse(localStorage.getItem("sortierung")) }; } catch { /* Standard */ }
   let shopping = { cart: {}, done: {} };
@@ -255,8 +256,8 @@ function startApp() {
   function filterView() {
     const count = activeRanges() + (parseRating(filter.rating) !== null);
     const actions = filterActions(
-      () => filter.title || filter.ingredients || filter.rating || filter.tags.length || filter.version || activeRanges(),
-      () => { filter = { ...empty }; });
+      () => filter.title || filter.ingredients || filter.rating || filter.tags.length || activeRanges(),
+      () => { filter = { ...empty, version: filter.version }; });
     const input = (key, label, placeholder) => textField(filter[key], label, placeholder, "",
       value => { filter[key] = value; actions.update(); });
 
@@ -272,10 +273,10 @@ function startApp() {
     }));
     // Neueste zuerst (TM7, TM6, TM5, TM31); Rezeptdateien älterer Versionen enthalten keine Angabe, dann entfällt die Auswahl
     const versions = [...new Set(data.recipes.flatMap(versionList))].sort().reverse();
-    if (!versions.includes(filter.version)) filter.version = "";
+    filter.version = versions.includes(ownVersion()) ? ownVersion() : "";
     const devices = el("div", { className: "versions" }, ...["", ...versions].map(v => {
       const box = el("input", { type: "radio", name: "version", checked: filter.version === v });
-      box.onchange = () => { filter.version = v; actions.update(); };
+      box.onchange = () => { filter.version = v; localStorage.setItem("thermomix", v); actions.update(); };
       return el("label", {}, box, v || "Alle");
     }));
     const more = el("button", { type: "button", className: "more" }, "Filter",
