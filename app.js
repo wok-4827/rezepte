@@ -11,6 +11,7 @@ const number = (v, digits) => v.toFixed(digits).replace(".", ",");
 const euro = v => number(v, 2) + " €";
 const trimmed = v => String(Math.round(v * 100) / 100).replace(".", ",");
 const tagList = r => (r.tags || "").split(",").map(t => t.trim()).filter(t => t && t !== "cookidoo");
+const versionList = r => (r.tm_versions || "").split(",").map(v => v.trim()).filter(Boolean);
 const ownAverage = r => r.ratings.length
   ? r.ratings.reduce((sum, [, v]) => sum + v, 0) / r.ratings.length : null;
 
@@ -74,6 +75,7 @@ function filterRecipes(recipes, filter) {
     (!title || has(r.title, title) || has(r.title_de, title))
     && wanted.every(q => r.ingredients.some(([raw, de]) => has(raw, q) || has(de, q)))
     && filter.tags.every(t => tagList(r).includes(t))
+    && (!filter.version || versionList(r).includes(filter.version))
     && (min === null || (ownAverage(r) !== null && ownAverage(r) >= min))
     && inRanges(r, filter.ranges));
 }
@@ -162,7 +164,7 @@ async function readRecipeFile(file) {
 function startApp() {
   const $ = id => document.getElementById(id);
   const main = $("main");
-  const empty = { title: "", ingredients: "", tags: [], rating: "", ranges: {} };   // ranges: {Schlüssel: [von, bis]}
+  const empty = { title: "", ingredients: "", tags: [], version: "", rating: "", ranges: {} };   // ranges: {Schlüssel: [von, bis]}
   const fromFile = document.body.dataset.source === "datei";
   let images = null;       // gespeicherte Bilder: {done, total}
   let pageStored = false;                                 // sw.js ist aktiv
@@ -253,7 +255,7 @@ function startApp() {
   function filterView() {
     const count = activeRanges() + (parseRating(filter.rating) !== null);
     const actions = filterActions(
-      () => filter.title || filter.ingredients || filter.rating || filter.tags.length || activeRanges(),
+      () => filter.title || filter.ingredients || filter.rating || filter.tags.length || filter.version || activeRanges(),
       () => { filter = { ...empty }; });
     const input = (key, label, placeholder) => textField(filter[key], label, placeholder, "",
       value => { filter[key] = value; actions.update(); });
@@ -268,6 +270,14 @@ function startApp() {
       });
       return b;
     }));
+    // Neueste zuerst (TM7, TM6, TM5, TM31); Rezeptdateien älterer Versionen enthalten keine Angabe, dann entfällt die Auswahl
+    const versions = [...new Set(data.recipes.flatMap(versionList))].sort().reverse();
+    if (!versions.includes(filter.version)) filter.version = "";
+    const devices = el("div", { className: "versions" }, ...["", ...versions].map(v => {
+      const box = el("input", { type: "radio", name: "version", checked: filter.version === v });
+      box.onchange = () => { filter.version = v; actions.update(); };
+      return el("label", {}, box, v || "Alle");
+    }));
     const more = el("button", { type: "button", className: "more" }, "Filter",
       el("span", { textContent: (count ? `${count} aktiv` : "Zeit, Bewertung, Nährwerte, Kosten") + "  ›" }));
     more.onclick = () => { location.hash = "filter"; };
@@ -277,6 +287,7 @@ function startApp() {
     list.onclick = () => { location.hash = "einkauf"; };
     actions.update();
     return [
+      ...(versions.length ? [el("h2", { textContent: "Thermomix-Version" }), devices] : []),
       el("h2", { textContent: "Titel" }), input("title", "Titel", "z. B. Risotto"),
       el("h2", { textContent: "Zutaten" }), input("ingredients", "Zutaten", "z. B. Parmesan; Sahne"),
       el("p", { className: "small", textContent: "Mehrere Zutaten mit ; trennen" }),
@@ -563,6 +574,7 @@ function startApp() {
     const tips = parseSteps(german && r.tips_de || r.tips);
     const own = ownAverage(r);
     return [
+      versionList(r).length ? el("div", { className: "devices", textContent: versionList(r).join(", ") }) : null,
       picture(r, "photo", false),
       tagList(r).length ? el("div", { className: "lists", textContent: tagList(r).join(" · ") }) : null,
       el("h2", { className: "title", textContent: german && r.title_de || r.title }),
